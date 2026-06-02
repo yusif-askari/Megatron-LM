@@ -99,6 +99,66 @@ def gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_
     return model
 
 
+def moe_gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_collection=None):
+    """Build a GPTModel with the two-expert MoE output head.
+
+    Mirrors gpt_builder but returns MoEGPTModel.  Vocab boundaries are derived
+    from args.base_vocab_size (set by populate_omni_metadata_from_tokenizer).
+    """
+    from multimodal_moe_head.config import MoEOutputHeadConfig
+    from multimodal_moe_head.moe_gpt_model import MoEGPTModel
+
+    print_rank_0('building MoE GPT model ...')
+    if config is None:
+        if args.yaml_cfg is not None:
+            config = core_transformer_config_from_yaml(args, "language_model")
+        else:
+            config = core_transformer_config_from_args(args)
+
+    head_config = MoEOutputHeadConfig(
+        total_vocab_size=args.padded_vocab_size,
+        text_vocab_size=getattr(args, 'base_vocab_size', args.padded_vocab_size),
+        router_loss_coeff=getattr(args, 'moe_router_loss_coeff', 0.01),
+        teacher_force_steps=getattr(args, 'moe_teacher_force_steps', 0),
+        expert_parallel_size=getattr(args, 'expert_model_parallel_size', 1),
+    )
+
+    use_te = args.transformer_impl == "transformer_engine"
+    if args.spec is not None:
+        transformer_layer_spec = import_module(args.spec)
+    else:
+        # The transformer body stays DENSE even when --num-experts is set.
+        # --num-experts is only needed to satisfy Megatron's EP>1 validation
+        # assertion and to create the expert-parallel process groups for the
+        # MoE *output head*; it must not turn the transformer FFN into MoE.
+        # Force num_experts=None for the layer-spec build only.
+        _saved_num_experts = args.num_experts
+        args.num_experts = None
+        try:
+            transformer_layer_spec = _get_transformer_layer_spec(use_te, config)
+        finally:
+            args.num_experts = _saved_num_experts
+
+    model = MoEGPTModel(
+        config=config,
+        transformer_layer_spec=transformer_layer_spec,
+        vocab_size=args.padded_vocab_size,
+        max_sequence_length=args.max_position_embeddings,
+        pre_process=pre_process,
+        post_process=post_process,
+        fp16_lm_cross_entropy=args.fp16_lm_cross_entropy,
+        parallel_output=True,
+        position_embedding_type=args.position_embedding_type,
+        rotary_percent=args.rotary_percent,
+        rotary_base=args.rotary_base,
+        rope_scaling=args.use_rope_scaling,
+        vp_stage=vp_stage,
+        pg_collection=pg_collection,
+        head_config=head_config,
+    )
+    return model
+
+
 def _get_transformer_layer_spec(use_te, config):
     """Get transformer layer specification based on configuration.
 

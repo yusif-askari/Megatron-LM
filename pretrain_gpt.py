@@ -2,13 +2,14 @@
 
 import json
 import math
+import os
 from functools import partial
 from typing import List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
-from gpt_builders import gpt_builder
+from gpt_builders import gpt_builder, moe_gpt_builder
 from megatron.core import parallel_state
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, MockGPTDataset
@@ -38,6 +39,103 @@ except ImportError:
     has_nvidia_modelopt = False
 
 stimer = StragglerDetector()
+
+
+def add_moe_head_args(parser):
+    """Extra CLI arguments for the two-expert MoE output head."""
+    group = parser.add_argument_group('MoE output head')
+    group.add_argument('--moe-output-head', action='store_true',
+                       help='Replace the standard LM head with the two-expert MoE output head.')
+    group.add_argument('--moe-teacher-force-steps', type=int, default=10**9,
+                       help='Number of steps to use teacher-forced routing before switching to '
+                            'learned router. Default (10^9) is effectively infinite.')
+    group.add_argument('--moe-router-loss-coeff', type=float, default=0.01,
+                       help='Coefficient for the router cross-entropy auxiliary loss.')
+    group.add_argument('--moe-mock-multimodal', action='store_true',
+                       help='With --mock-data, emit a ~50/50 mix of text and vision/audio '
+                            'tokens (instead of the all-text sequential ramp) so the VA '
+                            'expert is exercised. For testing only.')
+    group.add_argument('--moe-head-log-memory', action='store_true',
+                       help='Print GPU memory (allocated/reserved) on EVERY rank every '
+                            'log-interval iterations. Unlike Megatron\'s built-in report '
+                            '(rank 0 only, first 2 iters), this surfaces per-iteration '
+                            'memory for both EP ranks (text vs vision/audio expert).')
+    return parser
+
+
+_last_moe_mem_log_iter = -1
+_moe_mem_tb_writer = None
+_moe_mem_tb_writer_init = False
+
+
+def _get_moe_mem_tb_writer(args):
+    """Per-rank TensorBoard writer for memory scalars (approach A: no gather).
+
+    Each rank owns its own SummaryWriter under tensorboard_dir/mem_rank{rank}/, so
+    both EP ranks (text vs vision/audio expert) show up as separate TB runs. This
+    needs no collective — unlike funneling through Megatron's single-rank writer.
+    Created lazily once; returns None if TB is unavailable/disabled.
+    """
+    global _moe_mem_tb_writer, _moe_mem_tb_writer_init
+    if _moe_mem_tb_writer_init:
+        return _moe_mem_tb_writer
+    _moe_mem_tb_writer_init = True
+    tb_dir = getattr(args, 'tensorboard_dir', None)
+    if not tb_dir:
+        return None
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError:
+        return None
+    rank = torch.distributed.get_rank()
+    _moe_mem_tb_writer = SummaryWriter(log_dir=os.path.join(tb_dir, f"mem_rank{rank}"))
+    return _moe_mem_tb_writer
+
+
+def _maybe_log_moe_head_memory(args):
+    """Per-rank GPU memory log, every log-interval, on all ranks (see --moe-head-log-memory).
+
+    Writes to both stdout and a per-rank TensorBoard run. Deduplicated to once per
+    iteration (forward_step runs once per microbatch). max_*_allocated is cumulative
+    since process start, so it reports the running peak (which stabilizes after the
+    first couple of iterations).
+    """
+    global _last_moe_mem_log_iter
+    if not getattr(args, 'moe_head_log_memory', False):
+        return
+    it = args.curr_iteration
+    if it == _last_moe_mem_log_iter or (it % args.log_interval != 0):
+        return
+    _last_moe_mem_log_iter = it
+
+    mb = 1024.0 * 1024.0
+    allocated = torch.cuda.memory_allocated() / mb
+    max_allocated = torch.cuda.max_memory_allocated() / mb
+    reserved = torch.cuda.memory_reserved() / mb
+    max_reserved = torch.cuda.max_memory_reserved() / mb
+    rank = torch.distributed.get_rank()
+
+    print(
+        f"[moe-head-mem][rank {rank}] iter {it} | "
+        f"allocated: {allocated:.1f} MB | max allocated: {max_allocated:.1f} MB | "
+        f"reserved: {reserved:.1f} MB | max reserved: {max_reserved:.1f} MB",
+        flush=True,
+    )
+
+    writer = _get_moe_mem_tb_writer(args)
+    if writer is not None:
+        writer.add_scalar('moe_head_memory/allocated_MB', allocated, it)
+        writer.add_scalar('moe_head_memory/max_allocated_MB', max_allocated, it)
+        writer.add_scalar('moe_head_memory/reserved_MB', reserved, it)
+        writer.add_scalar('moe_head_memory/max_reserved_MB', max_reserved, it)
+        writer.flush()
+
+
+def _adaptive_gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_collection=None):
+    """Select gpt_builder or moe_gpt_builder based on --moe-output-head."""
+    if getattr(args, 'moe_output_head', False):
+        return moe_gpt_builder(args, pre_process, post_process, vp_stage, config, pg_collection)
+    return gpt_builder(args, pre_process, post_process, vp_stage, config, pg_collection)
 
 def _ensure_complete_batch_on_all_tp_ranks(batch, device):
     """
@@ -509,6 +607,23 @@ def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, model: Optio
         if getattr(args, f"log_{modality}_weight", False):
             report[f"{modality}-weight"] = torch.tensor(weight, device=loss_mask.device)
 
+    # MoE output head: log router CE loss + utilization + accuracy for TensorBoard.
+    if model is not None:
+        _unwrapped = unwrap_model(model)
+        _router_loss = getattr(_unwrapped, '_moe_router_loss', None)
+        if _router_loss is not None:
+            report['moe_router_loss'] = torch.stack([
+                _router_loss.view(1),
+                torch.ones(1, device=_router_loss.device),
+            ])
+        _head_stats = getattr(_unwrapped, '_moe_head_stats', None)
+        if _head_stats is not None:
+            for stat_name, stat_val in _head_stats.items():
+                report[stat_name] = torch.stack([
+                    stat_val.view(1),
+                    torch.ones(1, device=stat_val.device),
+                ])
+
     # Pre-final-layernorm activation norm (if captured by hook).
     if model is not None and args.log_pre_final_ln_norm:
         unwrapped_model = unwrap_model(model)
@@ -533,6 +648,8 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
     """
     args = get_args()
     timers = get_timers()
+
+    _maybe_log_moe_head_memory(args)
 
     # Get the batch.
     timers('batch-generator', log_level=2).start()
@@ -697,6 +814,13 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
 
     config = core_gpt_dataset_config_from_args(args)
 
+    # Synthetic multimodal mock data: patch the mock dataset to emit a text/VA
+    # token mix so the MoE head's vision/audio expert is actually exercised.
+    if getattr(args, 'moe_mock_multimodal', False):
+        assert args.mock_data, "--moe-mock-multimodal requires --mock-data"
+        from multimodal_moe_head.mock_multimodal_data import enable_multimodal_mock
+        enable_multimodal_mock(text_fraction=0.5)
+
     if args.sft:
         dataset_type = SFTDataset
     else:
@@ -726,12 +850,18 @@ if __name__ == "__main__":
     # Optionally enable inprocess restart on pretrain
     pretrain, store = inprocess_restart.maybe_wrap_for_inprocess_restart(pretrain)
 
+    def _extra_args_provider(parser):
+        parser = add_moe_head_args(parser)
+        if has_nvidia_modelopt:
+            parser = add_modelopt_args(parser)
+        return parser
+
     pretrain(
         train_valid_test_datasets_provider,
-        partial(model_provider, gpt_builder),
+        partial(model_provider, _adaptive_gpt_builder),
         ModelType.encoder_or_decoder,
         forward_step,
         args_defaults={'tokenizer_type': 'GPT2BPETokenizer'},
-        extra_args_provider=add_modelopt_args if has_nvidia_modelopt else None,
+        extra_args_provider=_extra_args_provider,
         store=store,
     )
