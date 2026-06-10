@@ -131,30 +131,55 @@ class MoEGPTModel(GPTModel):
             result.router_loss.detach() if result.router_loss is not None else None
         )
 
-        # Expert utilization and router accuracy — logged per-rank, averaged across DP.
+        # Expert utilization and router accuracy. Each metric is reported as a
+        # [numerator, denominator] pair so the cross-rank reduction in training.py
+        # (Σnumerator / Σdenominator over the data-parallel group) yields an EXACT
+        # token-weighted GLOBAL value, robust to unequal per-rank/micro-batch token
+        # counts (e.g. variable padding/masking).
         # flat_labels layout matches head.py: labels [b,s] → transpose → [s,b] → view(-1) → [s*b].
         N = result.routing_decision.numel()
         if N > 0:
-            text_frac = torch.tensor(
-                result.text_token_indices.numel() / N,
-                dtype=torch.float32, device=lm_loss.device,
-            )
-            va_frac = torch.tensor(
-                result.va_token_indices.numel() / N,
-                dtype=torch.float32, device=lm_loss.device,
-            )
-            flat_labels = labels.t().contiguous().view(-1)  # [s*b], same order as routing_decision
+            flat_labels = labels.t().contiguous().view(-1)  # [s*b], same order as router_logits
             text_vocab_size = self.output_layer.head_config.text_vocab_size
-            gt_modality = (flat_labels >= text_vocab_size).long()
-            valid = flat_labels >= 0
-            if valid.any():
-                router_acc = (result.routing_decision[valid] == gt_modality[valid]).float().mean()
-            else:
-                router_acc = torch.zeros(1, device=lm_loss.device).squeeze()
+            gt_modality = (flat_labels >= text_vocab_size).long()  # 0=text, 1=vision/audio
+            valid = flat_labels >= 0                               # exclude masked (-100) tokens
+
+            # ---- Learned-router quality metrics ---------------------------------
+            # All measured from the LEARNED router (argmax of its own logits) vs the
+            # ground-truth modality, ALWAYS — including during teacher forcing, where
+            # the actual dispatch is forced to ground truth and would be trivially
+            # "100% correct". Computed on-device as [numerator, denominator] pairs
+            # (no host sync); the DP-group reduction turns each into an exact
+            # token-weighted global value. Confusion counts on valid tokens:
+            logits = result.router_logits.float()
+            pred_v = logits.argmax(dim=-1)[valid]   # router prediction, valid tokens
+            gt_v = gt_modality[valid]               # ground truth,      valid tokens
+            is_text = gt_v == 0
+            is_va = gt_v == 1
+            n_valid = valid.sum().float()
+            n_text_gt = is_text.sum().float()
+            n_va_gt = is_va.sum().float()
+            text_correct = (is_text & (pred_v == 0)).sum().float()   # text routed to text (TP_text)
+            va_correct = (is_va & (pred_v == 1)).sum().float()       # VA routed to VA  (TP_va)
+            pred_text = (pred_v == 0).sum().float()                  # tokens routed to text expert
+            pred_va = (pred_v == 1).sum().float()                    # tokens routed to VA expert
+            # Mean max-softmax probability = router decisiveness / confidence.
+            conf_sum = torch.softmax(logits, dim=-1).max(dim=-1).values[valid].sum()
+
             self._moe_head_stats = {
-                'moe_expert0_frac': text_frac.detach(),
-                'moe_expert1_frac': va_frac.detach(),
-                'moe_router_accuracy': router_acc.detach(),
+                # Learned-router quality: overall accuracy + per-modality recall
+                # (token reaches the right expert) and precision (expert receives
+                # only its modality). Together they are the full confusion matrix.
+                'moe_router_accuracy': torch.stack([text_correct + va_correct, n_valid]).detach(),
+                'moe_router_text_recall': torch.stack([text_correct, n_text_gt]).detach(),
+                'moe_router_va_recall': torch.stack([va_correct, n_va_gt]).detach(),
+                'moe_router_text_precision': torch.stack([text_correct, pred_text]).detach(),
+                'moe_router_va_precision': torch.stack([va_correct, pred_va]).detach(),
+                # Learned-router intended load (collapse detector: what the router
+                # WOULD route to VA, independent of the teacher-forced dispatch above).
+                'moe_router_pred_va_frac': torch.stack([pred_va, n_valid]).detach(),
+                # Mean confidence in its own top choice (sharpening over training).
+                'moe_router_confidence': torch.stack([conf_sum, n_valid]).detach(),
             }
         else:
             self._moe_head_stats = None

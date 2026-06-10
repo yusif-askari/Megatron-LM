@@ -30,7 +30,7 @@ echo "START TIME: $(date)"
 ################ Smoke-test config ################
 MBS=2
 GBS=16         # grad_accum = GBS / (MBS * DP) = 16 / (2*2) = 4
-SEQ_LEN=1024
+SEQ_LEN=${SEQ_LEN:-1024}   # overridable: sbatch --export=ALL,SEQ_LEN=4096 ...
 
 # CUDA caching-allocator mode (mirror of the MoE smoke script so dense vs MoE is
 # an apples-to-apples comparison). Overridable: sbatch --export=ALL,EXPANDABLE_SEGMENTS=false
@@ -61,7 +61,7 @@ DEBUG_DIR=$EXP_DIR/debug/$SLURM_JOB_ID
 LOGGING_DIR=$EXP_DIR/logging
 # Self-describing per-run leaf under tb_runs/ (siblings, never nested). Point
 # `tensorboard --logdir $LOGGING_DIR/tb_runs` at the parent for clean runs.
-RUN_NAME=${EXP_NAME}-${SLURM_NPROCS}gpu-${ALLOC_TAG}-${SLURM_JOB_ID}
+RUN_NAME=${EXP_NAME}-${SLURM_NPROCS}gpu-dense-seq${SEQ_LEN}-${ALLOC_TAG}-${SLURM_JOB_ID}
 TENSORBOARD_DIR=$LOGGING_DIR/tb_runs/$RUN_NAME
 METADATA_DIR=$EXP_DIR/metadata
 

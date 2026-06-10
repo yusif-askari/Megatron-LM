@@ -121,6 +121,7 @@ def moe_gpt_builder(args, pre_process, post_process, vp_stage=None, config=None,
         router_loss_coeff=getattr(args, 'moe_router_loss_coeff', 0.01),
         teacher_force_steps=getattr(args, 'moe_teacher_force_steps', 0),
         expert_parallel_size=getattr(args, 'expert_model_parallel_size', 1),
+        log_router_inputs=getattr(args, 'moe_log_router_inputs', 0),
     )
 
     use_te = args.transformer_impl == "transformer_engine"

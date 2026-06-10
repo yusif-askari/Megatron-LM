@@ -60,12 +60,30 @@ def add_moe_head_args(parser):
                             'log-interval iterations. Unlike Megatron\'s built-in report '
                             '(rank 0 only, first 2 iters), this surfaces per-iteration '
                             'memory for both EP ranks (text vs vision/audio expert).')
+    group.add_argument('--moe-log-router-inputs', type=int, default=0,
+                       help='Diagnostic: log the per-sequence modality (text vs vision) of the '
+                            'first N micro-batches each rank receives, to verify the 1-text + '
+                            '1-vision interleaving. 0 = off.')
+    group.add_argument('--moe-interleave-modality-data', action='store_true',
+                       help='Build a text blend and a vision blend separately and interleave '
+                            'them 1:1 (even sample idx -> text, odd -> vision). With MBS=2 this '
+                            'makes every micro-batch exactly 1 text + 1 vision sample. Requires '
+                            '--moe-text-data-path and --moe-vision-data-path.')
+    group.add_argument('--moe-text-data-path', nargs='*', default=None,
+                       help='Dataset prefixes (and optional weights) for the TEXT blend, same '
+                            'format as --data-path. Used only with --moe-interleave-modality-data.')
+    group.add_argument('--moe-vision-data-path', nargs='*', default=None,
+                       help='Dataset prefixes (and optional weights) for the VISION blend, same '
+                            'format as --data-path. Used only with --moe-interleave-modality-data.')
     return parser
 
 
 _last_moe_mem_log_iter = -1
 _moe_mem_tb_writer = None
 _moe_mem_tb_writer_init = False
+# Per-rank iteration-time tracking (wall-clock between consecutive logged iters).
+_last_moe_iter_wall = None
+_last_moe_iter_num = None
 
 
 def _get_moe_mem_tb_writer(args):
@@ -100,7 +118,7 @@ def _maybe_log_moe_head_memory(args):
     since process start, so it reports the running peak (which stabilizes after the
     first couple of iterations).
     """
-    global _last_moe_mem_log_iter
+    global _last_moe_mem_log_iter, _last_moe_iter_wall, _last_moe_iter_num
     if not getattr(args, 'moe_head_log_memory', False):
         return
     it = args.curr_iteration
@@ -115,10 +133,27 @@ def _maybe_log_moe_head_memory(args):
     max_reserved = torch.cuda.max_memory_reserved() / mb
     rank = torch.distributed.get_rank()
 
+    # Per-rank wall-clock seconds/iteration. Measured at this fixed point in the
+    # training loop (first micro-batch of each logged iter), so the delta between
+    # consecutive logged iters / #iters = this rank's per-iteration wall-clock.
+    # No barrier/sync, so unlike the global 'iteration-time' scalar this is THIS
+    # rank's own time (useful for spotting a straggler). NOTE: ranks are coupled
+    # by the per-step gradient all-reduce / optimizer, so a slow rank inflates
+    # everyone's wall-clock here — compare it against the per-op breakdown timers
+    # (max across ranks) to localize the bottleneck.
+    import time
+    now = time.monotonic()
+    iter_time = None
+    if _last_moe_iter_wall is not None and it > _last_moe_iter_num:
+        iter_time = (now - _last_moe_iter_wall) / (it - _last_moe_iter_num)
+    _last_moe_iter_wall = now
+    _last_moe_iter_num = it
+
+    iter_time_str = f" | sec/iter: {iter_time:.3f}" if iter_time is not None else ""
     print(
         f"[moe-head-mem][rank {rank}] iter {it} | "
         f"allocated: {allocated:.1f} MB | max allocated: {max_allocated:.1f} MB | "
-        f"reserved: {reserved:.1f} MB | max reserved: {max_reserved:.1f} MB",
+        f"reserved: {reserved:.1f} MB | max reserved: {max_reserved:.1f} MB{iter_time_str}",
         flush=True,
     )
 
@@ -128,6 +163,8 @@ def _maybe_log_moe_head_memory(args):
         writer.add_scalar('moe_head_memory/max_allocated_MB', max_allocated, it)
         writer.add_scalar('moe_head_memory/reserved_MB', reserved, it)
         writer.add_scalar('moe_head_memory/max_reserved_MB', max_reserved, it)
+        if iter_time is not None:
+            writer.add_scalar('moe_head_timing/sec_per_iter', iter_time, it)
         writer.flush()
 
 
@@ -618,11 +655,11 @@ def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, model: Optio
             ])
         _head_stats = getattr(_unwrapped, '_moe_head_stats', None)
         if _head_stats is not None:
+            # Each stat is already a [numerator, denominator] pair; report it as-is so
+            # the data-parallel-group reduction (Σnum / Σden) yields an exact
+            # token-weighted global value (see MoEGPTModel._postprocess).
             for stat_name, stat_val in _head_stats.items():
-                report[stat_name] = torch.stack([
-                    stat_val.view(1),
-                    torch.ones(1, device=stat_val.device),
-                ])
+                report[stat_name] = stat_val.view(-1)
 
     # Pre-final-layernorm activation norm (if captured by hook).
     if model is not None and args.log_pre_final_ln_norm:
@@ -832,6 +869,34 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
             dataset_type = GPTDataset
 
     print_rank_0("> building train, validation, and test datasets for GPT ...")
+
+    # Strict 1:1 modality interleaving: build a text blend and a vision blend
+    # separately and interleave them so every MBS=2 micro-batch is 1 text + 1
+    # vision sample (see multimodal_moe_head/interleaved_modality_data.py).
+    if getattr(args, 'moe_interleave_modality_data', False):
+        from megatron.core.datasets.utils import get_blend_from_list
+        from multimodal_moe_head.interleaved_modality_data import (
+            build_interleaved_modality_datasets,
+        )
+
+        assert args.moe_text_data_path and args.moe_vision_data_path, (
+            "--moe-interleave-modality-data requires both --moe-text-data-path "
+            "and --moe-vision-data-path"
+        )
+        if args.micro_batch_size != 2:
+            print_rank_0(
+                f"WARNING: --moe-interleave-modality-data assumes MBS=2 for a 1 text + 1 "
+                f"vision split per micro-batch, but micro_batch_size={args.micro_batch_size}."
+            )
+        return build_interleaved_modality_datasets(
+            dataset_type,
+            train_val_test_num_samples,
+            partial(is_dataset_built_on_rank, vp_stage=vp_stage),
+            config,
+            text_blend=get_blend_from_list(args.moe_text_data_path),
+            vision_blend=get_blend_from_list(args.moe_vision_data_path),
+            split=args.split,
+        )
 
     train_ds, valid_ds, test_ds = BlendedMegatronDatasetBuilder(
         dataset_type, train_val_test_num_samples, partial(is_dataset_built_on_rank, vp_stage=vp_stage), config

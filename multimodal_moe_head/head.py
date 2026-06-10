@@ -242,6 +242,57 @@ class MoEOutputHead(MegatronModule):
     # Forward
     # ------------------------------------------------------------------
 
+    def _log_router_inputs(self, labels: torch.Tensor, current_step: int) -> None:
+        """Print the per-sample modality of this rank's micro-batch.
+
+        Logs the first `head_config.log_router_inputs` micro-batches seen on this
+        rank. With --use-packed-seq-params the MBS samples are packed into a
+        single [b=1, s=MBS*seq_len] row, so we split each row into seq_len-sized
+        chunks (the original samples) and classify each: a text-blend sample is
+        ~all text ids (< text_vocab_size); a vision-blend sample (img2txt /
+        interleave) mixes caption text with image/audio ids (>= text_vocab_size).
+        This makes the 1-text + 1-vision interleaving directly verifiable per rank.
+        """
+        count = getattr(self, "_router_input_log_count", 0)
+        if count >= self.head_config.log_router_inputs:
+            return
+        self._router_input_log_count = count + 1
+
+        tvs = self.text_vocab_size
+        try:
+            import torch.distributed as dist
+            rank = dist.get_rank() if dist.is_initialized() else 0
+        except Exception:
+            rank = 0
+        try:
+            ep_rank = parallel_state.get_expert_model_parallel_rank()
+            dp_rank = parallel_state.get_data_parallel_rank()
+        except Exception:
+            ep_rank = dp_rank = -1
+        # Per-sample length so we can un-pack the packed micro-batch.
+        try:
+            from megatron.training import get_args
+            seqlen = int(get_args().seq_length)
+        except Exception:
+            seqlen = labels.shape[-1]
+
+        parts = []
+        flat = labels.reshape(-1)
+        n_sub = max(1, flat.numel() // seqlen)
+        for j in range(n_sub):
+            sub = flat[j * seqlen:(j + 1) * seqlen]
+            va = int((sub >= tvs).sum().item())
+            txt = int(((sub >= 0) & (sub < tvs)).sum().item())
+            frac = va / max(1, sub.numel())
+            kind = "VISION" if frac > 0.5 else ("TEXT" if frac < 0.02 else "MIXED")
+            parts.append(f"sample{j}={kind}(text={txt},va={va},va_frac={frac:.2f})")
+        print(
+            f"[ROUTER-INPUT] iter={current_step} rank={rank} ep_rank={ep_rank} "
+            f"dp_rank={dp_rank} packed_rows={labels.shape[0]} samples={n_sub} "
+            + " ".join(parts),
+            flush=True,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -263,6 +314,8 @@ class MoEOutputHead(MegatronModule):
             labels_sb = labels.transpose(0, 1).contiguous()
             flat_labels = labels_sb.reshape(N)
             modality_target = modality_target_from_labels(flat_labels, self.text_vocab_size)
+            if self.head_config.log_router_inputs > 0:
+                self._log_router_inputs(labels, current_step)
             if current_step < self.head_config.teacher_force_steps:
                 routing_map = teacher_forced_routing_map(modality_target)
             else:

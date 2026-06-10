@@ -21,6 +21,10 @@ class MoEOutputHeadConfig:
 
     expert_parallel_size: int = 1
 
+    # Diagnostic: log the per-sequence modality of the first N micro-batches this
+    # rank receives (0 = off). Used to verify the 1-text + 1-vision interleaving.
+    log_router_inputs: int = 0
+
     def __post_init__(self):
         assert self.text_vocab_size > 0
         assert self.total_vocab_size > self.text_vocab_size, (
