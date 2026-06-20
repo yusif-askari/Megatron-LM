@@ -19,7 +19,8 @@ echo "START TIME: $(date)"
 ################ Run config ################
 # Set USE_MOE_HEAD=false to run an identical baseline with the standard head
 # (same interleaved real data) for side-by-side memory/throughput comparison.
-USE_MOE_HEAD=true
+# Overridable: sbatch --export=ALL,USE_MOE_HEAD=false ...
+USE_MOE_HEAD=${USE_MOE_HEAD:-true}
 
 # CUDA caching-allocator mode. The MoE head has data-dependent per-expert token
 # counts (variable activation shapes each step), which fragments the allocator
@@ -52,6 +53,17 @@ MOE_LOG_ROUTER_INPUTS=${MOE_LOG_ROUTER_INPUTS:-0}
 TP=${TP:-1}
 EP=${EP:-2}
 
+# Standard-head (dense) baseline: force EP=1 (no expert parallelism, no
+# --num-experts, so the transformer FFN stays dense) and tag the run "dense".
+# MoE head: tag the run with its EP size. HEAD_TAG keeps the three runs
+# (ep2 / ep1 / dense) in distinct, self-describing output dirs.
+if [ "$USE_MOE_HEAD" = true ]; then
+    HEAD_TAG=ep${EP}
+else
+    EP=1
+    HEAD_TAG=dense
+fi
+
 # 8000 iters * ~1M tokens ~= 8.39B tokens total.
 TRAINING_STEPS=${TRAINING_STEPS:-8000}   # overridable for short validation runs
 CHECKPOINT_STEPS=1000
@@ -61,7 +73,7 @@ CHECKPOINT_STEPS=1000
 # data has genuinely separable modalities (text ids < base_vocab, vision ids >=
 # base_vocab), so the router learns quickly; a short warmup is plenty.
 # Overridable: sbatch --export=ALL,TEACHER_FORCE_STEPS=0 ...
-TEACHER_FORCE_STEPS=${TEACHER_FORCE_STEPS:-200}
+TEACHER_FORCE_STEPS=${TEACHER_FORCE_STEPS:-1000000000}
 
 ################ Real Stage-1 data ################
 # Two modality roots. We discover every (.bin,.idx) prefix under each, build a
@@ -91,8 +103,9 @@ else
     PROJECT_NAME=moe-head-baseline-smoke
 fi
 
-# Self-describing experiment name: <project>-<N>nodes-tp<TP>-ep<EP>-seq<SEQ_LEN>-mbs<MBS>
-EXP_NAME=${PROJECT_NAME}-${SLURM_NNODES}nodes-tp${TP}-ep${EP}-seq${SEQ_LEN}-mbs${MBS}
+# Self-describing experiment name: <project>-<N>nodes-tp<TP>-<head>-seq<SEQ_LEN>-mbs<MBS>
+# where <head> is ep2 / ep1 (MoE head) or dense (standard head).
+EXP_NAME=${PROJECT_NAME}-${SLURM_NNODES}nodes-tp${TP}-${HEAD_TAG}-seq${SEQ_LEN}-mbs${MBS}
 PROJECT_DIR=$MEGATRON_LM_DIR/logs/Meg-Runs/$PROJECT_NAME
 EXP_DIR=$PROJECT_DIR/$EXP_NAME
 CKPT_DIR=$EXP_DIR/checkpoints
