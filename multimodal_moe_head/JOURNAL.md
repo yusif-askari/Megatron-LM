@@ -168,7 +168,7 @@ the totals reported. Result:
 ### 4.2 Vision data + 1:1 interleaving
 Confirmed **≥15B image tokens** (`Apertus1p5_stage1_tokenized/8B`,
 supervisor-approved path; the cluster-wide `MERGED/` symlink had been removed, so
-per-dataset `.bin/.idx` are used). `interleaved_modality_data.py` makes each MBS=2
+per-dataset `.bin/.idx` are used). `data/interleaved.py` makes each MBS=2
 micro-batch **exactly 1 text + 1 vision** (even idx = text, odd = vision), so
 modality is perfectly predictable — the antidote to §3.5 collapse.
 `--moe-log-router-inputs` logs per-sample modality to verify the 1:1 pattern.

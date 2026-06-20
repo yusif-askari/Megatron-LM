@@ -855,7 +855,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     # token mix so the MoE head's vision/audio expert is actually exercised.
     if getattr(args, 'moe_mock_multimodal', False):
         assert args.mock_data, "--moe-mock-multimodal requires --mock-data"
-        from multimodal_moe_head.mock_multimodal_data import enable_multimodal_mock
+        from multimodal_moe_head.data import enable_multimodal_mock
         enable_multimodal_mock(text_fraction=0.5)
 
     if args.sft:
@@ -872,12 +872,10 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
 
     # Strict 1:1 modality interleaving: build a text blend and a vision blend
     # separately and interleave them so every MBS=2 micro-batch is 1 text + 1
-    # vision sample (see multimodal_moe_head/interleaved_modality_data.py).
+    # vision sample (see multimodal_moe_head/data/interleaved.py).
     if getattr(args, 'moe_interleave_modality_data', False):
         from megatron.core.datasets.utils import get_blend_from_list
-        from multimodal_moe_head.interleaved_modality_data import (
-            build_interleaved_modality_datasets,
-        )
+        from multimodal_moe_head.data import build_interleaved_modality_datasets
 
         assert args.moe_text_data_path and args.moe_vision_data_path, (
             "--moe-interleave-modality-data requires both --moe-text-data-path "

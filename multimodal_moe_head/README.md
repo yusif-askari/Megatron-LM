@@ -51,12 +51,13 @@ experts.py           OutputProjectionExperts: the two ColumnParallelLinear heads
 head.py              MoEOutputHead: routing, all-to-all (EP=2), per-token loss
 moe_gpt_model.py     MoEGPTModel (GPTModel subclass) + AuxLossAutoScaler
 integration.py       build_moe_output_head() factory + integration notes
-mock_multimodal_data.py        mock text+vision batches for smoke tests
-interleaved_modality_data.py   1-text + 1-vision micro-batch interleaving for real data
+data/                training data helpers
+  mock.py              mock text+vision batches for smoke tests
+  interleaved.py       1-text + 1-vision micro-batch interleaving for real data
 tests/               EP=1 (replicated) and EP=2 correctness tests
+scripts/             SLURM training launchers (submit-*.sh, see below)
 retokenize/          re-tokenize the ClimbMix corpus with the Apertus tokenizer
 hf_export/           convert an EP=2 MoE checkpoint to an HF ApertusMoE model (see CONVERSION.md)
-submit-*.sh          SLURM launchers (see below)
 ```
 
 ## How it plugs into Megatron
@@ -80,9 +81,9 @@ the current Stage-1 setup (32 nodes, GBS 256, WSD LR):
 
 ```bash
 # dense baseline
-sbatch multimodal_moe_head/submit-apertus-1p5-1b-climbmix-dense-stage1.sh
+sbatch multimodal_moe_head/scripts/submit-apertus-1p5-1b-climbmix-dense-stage1.sh
 # MoE head (EP=2)
-sbatch multimodal_moe_head/submit-apertus-1p5-1b-climbmix-moe-stage1.sh
+sbatch multimodal_moe_head/scripts/submit-apertus-1p5-1b-climbmix-moe-stage1.sh
 ```
 
 The dense/moe scripts differ only by the `USE_MOE_HEAD` default; both honour an
