@@ -14,6 +14,9 @@ against the ground-truth modality (derived from the label token-id range). The
 LM loss is the usual per-token cross-entropy, computed *within* the chosen
 expert's vocab via `vocab_parallel_cross_entropy`.
 
+> For the full story behind this module — the design decisions, training runs,
+> dead-ends, and the eval/visualization tooling — see [`JOURNAL.md`](JOURNAL.md).
+
 ## Design at a glance
 
 - **Hard top-1 routing (argmax).** The dispatch is non-differentiable, so the
